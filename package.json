@@ -52,8 +52,8 @@
     "bench:stream": "npm run build && node bench/stream.mjs"
   },
   "devDependencies": {
-    "oxlint": "^1.95.0",
-    "typescript": "^5.8.3"
+    "oxlint": "^1.97.0",
+    "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">=22"
