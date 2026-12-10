@@ -1,0 +1,64 @@
+{
+  "name": "pure-lz4",
+  "version": "0.2.0",
+  "description": "Functional, minimal LZ4 for JavaScript and TypeScript: frames, Web Streams and blocks in pure JS, no native addon or WASM",
+  "author": "Dave Tonge",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/davidgtonge/pure-lz4.git"
+  },
+  "homepage": "https://github.com/davidgtonge/pure-lz4#readme",
+  "bugs": "https://github.com/davidgtonge/pure-lz4/issues",
+  "keywords": [
+    "lz4",
+    "lz4-frame",
+    "compression",
+    "decompression",
+    "streams",
+    "web-streams",
+    "pure-js",
+    "browser",
+    "edge",
+    "typescript"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./simple": {
+      "types": "./dist/simple.d.ts",
+      "import": "./dist/simple.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "lint": "tsc -p tsconfig.json --noEmit && oxlint -D correctness -D suspicious src",
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "bench": "npm run build && node bench/bench.mjs",
+    "bench:isolated": "npm run build && node bench/isolated.mjs",
+    "prepublishOnly": "npm run lint && npm test",
+    "bench:stream": "npm run build && node bench/stream.mjs"
+  },
+  "devDependencies": {
+    "oxlint": "^1.95.0",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "pure-xxhash": "^0.1.0"
+  }
+}

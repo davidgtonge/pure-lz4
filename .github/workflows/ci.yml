@@ -1,0 +1,216 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# Every job is read-only unless it says otherwise; only `publish` gets more (an OIDC token for npm).
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+# Supply-chain notes:
+# - Actions are pinned to full commit SHAs (the comment gives the release), so a moved or hijacked tag
+#   can't change what runs here. Dependabot (.github/dependabot.yml) proposes updates.
+# - Tag builds, which get published, never restore a cache, so a cache written by another run can't
+#   leak into a release.
+
+env:
+  RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  # Type check with the strict extras, then oxlint.
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: ${{ env.RELEASE != 'true' && 'npm' || '' }}
+      - run: npm ci
+      - run: npm run lint
+
+  test:
+    name: test (node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '${{ matrix.node }}'
+          cache: ${{ env.RELEASE != 'true' && 'npm' || '' }}
+      # The reference implementation's command-line tool: test/cli.test.mjs checks it decodes
+      # pure-lz4's blocks, and that they are byte for byte what it writes. Ubuntu 24.04 ships 1.9.4.
+      - run: sudo apt-get install -y --no-install-recommends lz4 && lz4 --version
+      - run: npm ci
+      - run: npm test
+
+  # The differential tests, which skip when the other libraries are absent: each of lz4js, lz4-lite,
+  # node-lz4 (native), lz4-napi (Rust, native) and lz4-wasm (Rust, WASM) decodes pure-lz4's output,
+  # and pure-lz4 decodes theirs. They are test-only and never part of the package.
+  interop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: ${{ env.RELEASE != 'true' && 'npm' || '' }}
+      - run: sudo apt-get install -y --no-install-recommends lz4
+      - run: npm ci
+      - run: npm install --no-save --package-lock=false lz4js lz4-lite lz4 lz4-napi lz4-wasm-nodejs
+      - name: Test, with nothing skipped
+        shell: bash # with pipefail, so a failing test run fails the step despite the tee
+        run: |
+          npm run build
+          node --test --test-reporter=tap test/*.test.mjs 2>&1 | tee test.log
+          grep -q '^# skipped 0$' test.log || { echo "::error::some differential tests were skipped"; exit 1; }
+
+  # Packs exactly what a release publishes, installs the tarball into a fresh project, and compiles a
+  # consumer against it: strict, without skipLibCheck, as users meet the types.
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 24, package-manager-cache: false }
+      - run: npm ci
+      - run: npm run build
+      - run: npm pack --pack-destination "$RUNNER_TEMP"
+      - name: Install the tarball in a fresh project and compile against it
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir consumer && cd consumer
+          npm init -y >/dev/null && npm pkg set type=module
+          npm install --no-audit --no-fund ../pure-lz4-*.tgz typescript@5
+          cat > main.ts <<'EOF'
+          import { compressBlock, decompressBlock, tryDecompressBlock, Lz4Error, type DecompressOptions } from 'pure-lz4';
+          const input: Uint8Array = new TextEncoder().encode('hello hello hello hello world');
+          const block: Uint8Array = compressBlock(input);
+          const options: DecompressOptions = { size: input.length };
+          const result = tryDecompressBlock(block, options);
+          if (!result.ok) throw result.error satisfies Lz4Error;
+          console.log(new TextDecoder().decode(decompressBlock(block)));
+          EOF
+          echo '{ "compilerOptions": { "module": "NodeNext", "moduleResolution": "NodeNext", "target": "ES2022", "strict": true, "outDir": "out" } }' > tsconfig.json
+          npx tsc -p .
+          node out/main.js
+
+  # The other runtimes the README names. Each builds dist/ with Node, then runs it elsewhere.
+  # test/portable/suite.mjs is one conformance suite with no Node APIs (reference blocks, round
+  # trips, caller buffers, the size-prefixed form and errors); `npm test` runs it in Node too.
+  deno:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: ${{ env.RELEASE != 'true' && 'npm' || '' }}
+      - run: npm ci
+      - run: npm run build
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with: { deno-version: v2.x }
+      # Deno runs the whole Node suite (node:test, node:assert, and the lz4 tool, which the runner image
+      # includes) as well as the portable one; the differential tests skip.
+      - run: deno test --allow-read --allow-write --allow-env --allow-run --no-check test/
+      - run: deno run test/portable/run.mjs
+
+  bun:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: ${{ env.RELEASE != 'true' && 'npm' || '' }}
+      - run: npm ci
+      - run: npm run build
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: latest }
+      - run: bun test/portable/run.mjs
+
+  # Chromium, Firefox and WebKit, each on the page and in a module web worker.
+  browsers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: ${{ env.RELEASE != 'true' && 'npm' || '' }}
+      - run: npm ci
+      - run: npm run build
+      # Test-only tool, never part of the package; pinned here so updates are deliberate.
+      - run: npm install --no-save --package-lock=false playwright@1.65.1
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - run: node test/portable/browsers.mjs
+
+  # workerd, Cloudflare's Workers runtime, through Miniflare.
+  workerd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: ${{ env.RELEASE != 'true' && 'npm' || '' }}
+      - run: npm ci
+      - run: npm run build
+      - run: npm install --no-save --package-lock=false miniflare@4.20260730.0
+      - run: node test/portable/miniflare.mjs
+
+  # Runs only for a pushed tag like v1.0.1, after everything above passes, and only once someone
+  # approves the `npm` environment (Settings > Environments). Authenticates with npm trusted
+  # publishing: GitHub issues a short-lived OIDC token that npm accepts for packages that name this
+  # workflow and environment as their trusted publisher, so no npm token exists. npm also attaches
+  # provenance, linking the published version to this run and commit.
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test, interop, package, deno, bun, browsers, workerd]
+    runs-on: ubuntu-24.04
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/pure-lz4
+    permissions:
+      contents: read
+      id-token: write # the OIDC token npm trusted publishing (and provenance) needs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # No cache, and no registry-url: that option writes an .npmrc whose token placeholder can stop npm
+      # from trying OIDC.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 24, package-manager-cache: false }
+      - name: Check npm is new enough for trusted publishing (11.5.1+)
+        run: |
+          npm --version
+          node -e "const [a,b,c]=process.argv[1].split('.').map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)" "$(npm --version)" \
+            || { echo "::error::npm $(npm --version) is too old for trusted publishing"; exit 1; }
+      # --ignore-scripts: no dependency gets to run code in the job that can publish.
+      - run: npm ci --ignore-scripts
+      - name: Check the tag matches package.json
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          [ "$version" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME but package.json is $version"; exit 1; }
+      # prepublishOnly runs the lint and the tests (which build dist) once more, on exactly this checkout.
+      - run: npm publish --access public
